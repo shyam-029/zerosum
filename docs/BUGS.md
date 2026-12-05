@@ -1,12 +1,57 @@
+# Bug log
+
+## BUG-000: DBeaver cannot connect: invalid TimeZone "Asia/Calcutta"
+
+Date Found: 05-12-26 (first DBeaver connection to the local Postgres container)
+Environment: Windows 11 (time zone "India Standard Time"), DBeaver 26.3 (Java), Postgres 16.16 in Docker (`postgres:16`)
+
+What Happened: Test Connection failed with:
+```
+FATAL: invalid value for parameter "TimeZone": "Asia/Calcutta"
+```
+The database itself was healthy: `psql` inside the container ran `select version();` fine.
+
+Steps to Repeat:
+1. `docker compose up -d` (Postgres 16).
+2. On Windows set to India Standard Time, create a DBeaver PostgreSQL connection to `localhost:5432/ledger`.
+3. Click Test Connection.
+
+Why It Happened: The PostgreSQL JDBC driver sends the JVM's default time zone to the server when it connects. Java maps Windows "India Standard Time" to the old IANA name `Asia/Calcutta`. This Postgres build only knows the current name: checked with `pg_timezone_names`, which has `Asia/Kolkata` but not `Asia/Calcutta`. The server rejects the unknown name and refuses the connection.
+
+How We Fixed It: Set the client time zone to `Asia/Kolkata` in DBeaver (Window > Preferences > User Interface > Client timezone). Fallback: add `-Duser.timezone=Asia/Kolkata` to `dbeaver.ini`.
+
+Other Option We Looked At: Patching the container so the server accepts the old name. Rejected: the change is lost whenever the container is recreated, and it hides a client-side problem.
+
+How We Prevent This Later: The Spring Boot app is also Java and will hit the same error. Run it with `-Duser.timezone=Asia/Kolkata` (IntelliJ run configuration, and the same JVM option in Docker/CI). Store timestamps as `timestamptz` so the session time zone only affects display.
+
 ## BUG-001: Lost update on concurrent debits
 
-Date Found: 05-12-26 (Tested manually using two open database windows in DBeaver)
-What Happened: Two ₹300 withdrawals ran at the exact same time on an account with ₹500. Both went through, leaving ₹200 instead of blocking the second one—meaning ₹300 went missing.
-Steps to Repeat: <paste your exact steps and results from Part 1>
-Why It Happened: <explain the cause in simple words, e.g., both requests read the ₹500 balance at the same time before either could update it>
-How We Fixed It: <paste Part 2 steps and what happened when the second request had to wait>
-Other Option We Looked At: <describe the Part 3 conditional update and why you chose or skipped it>
-How We Prevent This Later: Automated test for simultaneous withdrawals coming in Sprint 4.
+Date Found: 05-12-26 (reproduced by hand in two DBeaver sessions, manual commit mode)
+Environment: Postgres 16, default isolation (READ COMMITTED), no row locks
+
+What Happened: Two ₹300 withdrawals were made on an account holding ₹500. Both went through, leaving ₹200 instead of rejecting the second one, so ₹300 went missing. They did not need to happen at the exact same instant: the steps below were seconds apart. What matters is the order: both sessions read the balance before either one wrote it.
+
+Steps to Repeat:
+1. `create table accounts(id int primary key, balance bigint); insert into accounts values (1, 50000);` then commit (₹500 in paise).
+2. Session A: `select balance from accounts where id=1;` returns 50000.
+3. Session B: `select balance from accounts where id=1;` returns 50000.
+4. Session B: "app" computes 50000 - 30000, runs `update accounts set balance = 20000 where id=1;` and commits.
+5. Session A: "app" also computes 50000 - 30000 from its stale read, runs `update accounts set balance = 20000 where id=1;` and commits.
+6. `select balance from accounts where id=1;` returns 20000. Two debits of 30000 left 20000, not -10000 or a rejection: one debit was silently overwritten.
+
+Why It Happened: The decision ("is there enough money, and what is the new balance?") was made in the application from a value read earlier. READ COMMITTED lets each statement see committed data but does not stop two transactions from reading the same row and then both writing. The second write replaced the first instead of building on it (read, read, write, write).
+
+How We Fixed It: Lock the row when reading it: `select balance from accounts where id=1 for update;`
+- Session A takes the lock and gets 50000.
+- Session B's `select ... for update` blocks until A finishes.
+- A updates to 20000 and commits, which releases the lock.
+- B unblocks and now reads 20000, not 50000. Its check 20000 >= 30000 fails, so the second debit is correctly rejected and B rolls back.
+
+Other Option We Looked At: A single conditional update: `update accounts set balance = balance - 30000 where id = 1 and balance >= 30000;` The first one updates 1 row; the second updates 0 rows, meaning insufficient funds. It is correct for a single balance and needs no explicit lock. Not chosen as the main design: a transfer must lock two accounts, write two ledger entries, an outbox row and an idempotency record in one transaction, and needs the current balances to validate. Explicit `FOR UPDATE` in ascending ID order covers all of that (see BUG-002). Kept as an ADR alternative.
+
+Related Lesson: In manual-commit mode an error inside a transaction aborts it; Postgres rejects every later statement ("current transaction is aborted") until a rollback. The service layer must roll back on any exception.
+
+How We Prevent This Later: Sprint 4 test runs many concurrent debits on one account and asserts no negative balance and money conserved. The Sprint 7 ablation removes `FOR UPDATE` to show the lost update returns.
 
 ## BUG-002: Deadlock on opposite-direction transfers
 
