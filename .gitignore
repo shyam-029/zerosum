@@ -1,0 +1,20 @@
+# Build output
+target/
+*.class
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local env and secrets
+.env
+*.local.yml
+
+# Study material (copyrighted, never commit)
+zerosum-study-slides/
+*.pdf
